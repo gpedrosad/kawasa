@@ -6,9 +6,10 @@ import {
   SUBSCRIPTION_VALUE,
   type PipelineStageId,
 } from "@/config/pipeline";
+import { getDb, rowsOrEmpty } from "@/lib/db";
 import { logger } from "@/lib/logger";
-import { getSupabaseAdmin } from "@/lib/supabase";
 import { recordConversion } from "@/services/attribution/record-conversion";
+import type { ContactRow, ConversationRow } from "@/types/database";
 
 export interface CrmConversationCard {
   id: string;
@@ -24,65 +25,40 @@ export interface CrmConversationCard {
   personalLink: string | null;
 }
 
-type ContactJoin = {
-  phone_number: string;
-  profile_name: string | null;
-  wa_ref: string | null;
-};
-
-type ConversationListRow = {
-  id: string;
-  stage: string;
-  status: string;
-  contact_id: string;
-  last_message_at: string | null;
-  contacts: ContactJoin | ContactJoin[] | null;
+/** Conversación con los datos de su contacto (null si el join no encuentra ninguno). */
+type ConversationListRow = Pick<
+  ConversationRow,
+  "id" | "stage" | "status" | "contact_id" | "last_message_at"
+> & {
+  [K in "phone_number" | "profile_name" | "wa_ref"]: ContactRow[K] | null;
 };
 
 export async function listCrmConversations(): Promise<CrmConversationCard[]> {
-  const db = getSupabaseAdmin();
+  const db = getDb();
 
-  const { data, error } = await db
-    .from("conversations")
-    .select(
-      `
-      id,
-      stage,
-      status,
-      contact_id,
-      last_message_at,
-      contacts (
-        phone_number,
-        profile_name,
-        wa_ref
+  const rows = await db<ConversationListRow[]>`
+    select
+      v.id, v.stage, v.status, v.contact_id, v.last_message_at,
+      c.phone_number, c.profile_name, c.wa_ref
+    from kapso.conversations v
+    left join kapso.contacts c on c.id = v.contact_id
+    order by v.last_message_at desc nulls last
+    limit 200
+  `;
+
+  const adTouches = rows.length
+    ? await rowsOrEmpty(
+        db<{ conversation_id: string }[]>`
+          select conversation_id
+          from kapso.ad_touches
+          where conversation_id in ${db(rows.map((row) => row.id))}
+        `,
+        "ad touches del CRM",
       )
-    `,
-    )
-    .order("last_message_at", { ascending: false, nullsFirst: false })
-    .limit(200);
-
-  if (error) {
-    throw error;
-  }
-
-  const rows = (data ?? []) as unknown as ConversationListRow[];
-  const conversationIds = rows.map((row) => row.id);
-
-  const { data: adTouches } = conversationIds.length
-    ? await db
-        .from("ad_touches")
-        .select("conversation_id")
-        .in("conversation_id", conversationIds)
-    : { data: [] as Array<{ conversation_id: string | null }> };
-
-  const touchSet = new Set(
-    (adTouches ?? [])
-      .map((touch) => touch.conversation_id)
-      .filter((id): id is string => Boolean(id)),
-  );
+    : [];
+  const touchSet = new Set(adTouches.map((touch) => touch.conversation_id));
 
   return rows.map((row) => {
-    const contact = Array.isArray(row.contacts) ? row.contacts[0] : row.contacts;
     const stage = isPipelineStageId(row.stage) ? row.stage : "nuevo";
 
     return {
@@ -90,12 +66,12 @@ export async function listCrmConversations(): Promise<CrmConversationCard[]> {
       stage,
       status: row.status,
       contactId: row.contact_id,
-      phoneNumber: contact?.phone_number ?? null,
-      contactName: contact?.profile_name ?? null,
+      phoneNumber: row.phone_number,
+      contactName: row.profile_name,
       lastMessageAt: row.last_message_at,
       lastMessageText: null,
       hasAdTouch: touchSet.has(row.id),
-      personalLink: contact?.wa_ref ? buildPersonalLink(contact.wa_ref) : null,
+      personalLink: row.wa_ref ? buildPersonalLink(row.wa_ref) : null,
     };
   });
 }
@@ -110,33 +86,23 @@ export async function moveConversationStage(input: {
   conversionStatus: string | null;
 }> {
   const stageConfig = getPipelineStage(input.stage);
-  const db = getSupabaseAdmin();
+  const db = getDb();
 
-  const { data: updated, error } = await db
-    .from("conversations")
-    .update({ stage: input.stage })
-    .eq("id", input.conversationId)
-    .select(
-      `
-      id,
-      stage,
-      status,
-      contact_id,
-      last_message_at,
-      contacts (
-        phone_number,
-        profile_name,
-        wa_ref
-      )
-    `,
+  const [row] = await db<ConversationListRow[]>`
+    with updated as (
+      update kapso.conversations
+      set stage = ${input.stage}
+      where id = ${input.conversationId}
+      returning id, stage, status, contact_id, last_message_at
     )
-    .single();
+    select updated.*, c.phone_number, c.profile_name, c.wa_ref
+    from updated
+    left join kapso.contacts c on c.id = updated.contact_id
+  `;
 
-  if (error) {
-    throw error;
+  if (!row) {
+    throw new Error(`No existe la conversación ${input.conversationId}`);
   }
-
-  const row = updated as unknown as ConversationListRow;
 
   let conversionRecorded = false;
   let conversionStatus: string | null = null;
@@ -166,20 +132,18 @@ export async function moveConversationStage(input: {
     conversionEvent: stageConfig.conversionEvent,
   });
 
-  const contact = Array.isArray(row.contacts) ? row.contacts[0] : row.contacts;
-
   return {
     conversation: {
       id: row.id,
       stage: input.stage,
       status: row.status,
       contactId: row.contact_id,
-      phoneNumber: contact?.phone_number ?? null,
-      contactName: contact?.profile_name ?? null,
+      phoneNumber: row.phone_number,
+      contactName: row.profile_name,
       lastMessageAt: row.last_message_at,
       lastMessageText: null,
       hasAdTouch: false,
-      personalLink: contact?.wa_ref ? buildPersonalLink(contact.wa_ref) : null,
+      personalLink: row.wa_ref ? buildPersonalLink(row.wa_ref) : null,
     },
     conversionRecorded,
     conversionEvent: stageConfig.conversionEvent,
@@ -195,30 +159,21 @@ export async function advanceConversationStage(input: {
   conversationId: string;
   stage: PipelineStageId;
 }): Promise<boolean> {
-  const db = getSupabaseAdmin();
-  const { data, error } = await db
-    .from("conversations")
-    .select("stage")
-    .eq("id", input.conversationId)
-    .maybeSingle();
+  const db = getDb();
+  const [row] = await db<{ stage: string }[]>`
+    select stage from kapso.conversations where id = ${input.conversationId}
+  `;
 
-  if (error) {
-    throw error;
-  }
-
-  const current = data && isPipelineStageId(data.stage) ? data.stage : "nuevo";
-  if (!data || !isStageAhead(current, input.stage)) {
+  const current = row && isPipelineStageId(row.stage) ? row.stage : "nuevo";
+  if (!row || !isStageAhead(current, input.stage)) {
     return false;
   }
 
-  const { error: updateError } = await db
-    .from("conversations")
-    .update({ stage: input.stage })
-    .eq("id", input.conversationId);
-
-  if (updateError) {
-    throw updateError;
-  }
+  await db`
+    update kapso.conversations
+    set stage = ${input.stage}
+    where id = ${input.conversationId}
+  `;
 
   logger.info("Conversación avanzada sola en el funnel", {
     conversationId: input.conversationId,

@@ -1,5 +1,5 @@
+import { getDb, toJsonb } from "@/lib/db";
 import { logger } from "@/lib/logger";
-import { getSupabaseAdmin } from "@/lib/supabase";
 import { persistAdTouch } from "@/services/attribution/persist-ad-touch";
 import type { Json } from "@/types/database";
 import type { Conversation, IncomingMessage, Media } from "@/types/whatsapp";
@@ -57,69 +57,69 @@ export async function persistIncomingMessage(input: {
     return null;
   }
 
-  const db = getSupabaseAdmin();
+  const db = getDb();
   const occurredAt = resolveOccurredAt(message.timestamp);
+  const lastMessageAt = occurredAt ?? new Date().toISOString();
   const profileName =
     input.profileName ?? conversation?.contactName ?? message.contactName;
 
-  const { data: contact, error: contactError } = await db
-    .from("contacts")
-    .upsert(
-      {
-        phone_number: phone,
-        wa_id: phone,
-        // Sin nombre no pisamos el que ya tenga el contacto.
-        ...(profileName ? { profile_name: profileName } : {}),
-      },
-      { onConflict: "phone_number" },
+  // Sin nombre no pisamos el que ya tenga el contacto.
+  const [contact] = await db<[{ id: string }]>`
+    insert into kapso.contacts as c (phone_number, wa_id, profile_name)
+    values (${phone}, ${phone}, ${profileName || null})
+    on conflict (phone_number) do update set
+      wa_id = excluded.wa_id,
+      profile_name = coalesce(excluded.profile_name, c.profile_name)
+    returning id
+  `;
+
+  await db`
+    insert into kapso.conversations (
+      id, contact_id, phone_number_id, status, last_message_at, last_inbound_at
+    ) values (
+      ${conversationId},
+      ${contact.id},
+      ${message.phoneNumberId ?? conversation?.phoneNumberId ?? null},
+      ${conversation?.status ?? "active"},
+      ${lastMessageAt},
+      ${lastMessageAt}
     )
-    .select("id")
-    .single();
+    on conflict (id) do update set
+      contact_id = excluded.contact_id,
+      phone_number_id = excluded.phone_number_id,
+      status = excluded.status,
+      last_message_at = excluded.last_message_at,
+      last_inbound_at = excluded.last_inbound_at
+  `;
 
-  if (contactError) {
-    throw contactError;
-  }
-
-  const { error: conversationError } = await db.from("conversations").upsert(
-    {
-      id: conversationId,
-      contact_id: contact.id,
-      phone_number_id:
-        message.phoneNumberId ?? conversation?.phoneNumberId ?? null,
-      status: conversation?.status ?? "active",
-      last_message_at: occurredAt ?? new Date().toISOString(),
-      last_inbound_at: occurredAt ?? new Date().toISOString(),
-    },
-    { onConflict: "id" },
-  );
-
-  if (conversationError) {
-    throw conversationError;
-  }
-
-  const { data: savedMessage, error: messageError } = await db
-    .from("messages")
-    .upsert(
-      {
-        provider_message_id: message.id,
-        conversation_id: conversationId,
-        contact_id: contact.id,
-        direction: "inbound",
-        type: message.type,
-        status: message.status ?? "received",
-        text: message.text ?? null,
-        media: toMediaJson(message.media),
-        occurred_at: occurredAt,
-        raw: (message.raw as Json | undefined) ?? null,
-      },
-      { onConflict: "provider_message_id" },
+  const [savedMessage] = await db<[{ id: string }]>`
+    insert into kapso.messages (
+      provider_message_id, conversation_id, contact_id, direction, type, status,
+      text, media, occurred_at, raw
+    ) values (
+      ${message.id},
+      ${conversationId},
+      ${contact.id},
+      'inbound',
+      ${message.type},
+      ${message.status ?? "received"},
+      ${message.text ?? null},
+      ${toJsonb(toMediaJson(message.media))},
+      ${occurredAt},
+      ${toJsonb(message.raw)}
     )
-    .select("id")
-    .single();
-
-  if (messageError) {
-    throw messageError;
-  }
+    on conflict (provider_message_id) do update set
+      conversation_id = excluded.conversation_id,
+      contact_id = excluded.contact_id,
+      direction = excluded.direction,
+      type = excluded.type,
+      status = excluded.status,
+      text = excluded.text,
+      media = excluded.media,
+      occurred_at = excluded.occurred_at,
+      raw = excluded.raw
+    returning id
+  `;
 
   if (message.referral) {
     try {

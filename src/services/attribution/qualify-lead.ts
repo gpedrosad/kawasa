@@ -1,7 +1,8 @@
 import { logger } from "@/lib/logger";
-import { getSupabaseAdmin } from "@/lib/supabase";
+import { getDb } from "@/lib/db";
 import { recordConversion } from "@/services/attribution/record-conversion";
 import { advanceConversationStage } from "@/services/crm/pipeline";
+import type { AdTouchRow } from "@/types/database";
 
 /** Meta atribuye al anuncio dentro de esta ventana desde el clic. */
 const AD_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
@@ -89,18 +90,14 @@ export function matchProfession(text: string | null | undefined): string | null 
 
 /** Último clic en un anuncio del contacto, si está dentro de la ventana de Meta. */
 async function findRecentAdTouch(contactId: string): Promise<{ id: string } | null> {
-  const { data: touch, error } = await getSupabaseAdmin()
-    .from("ad_touches")
-    .select("id, touched_at")
-    .eq("contact_id", contactId)
-    .not("ctwa_clid", "is", null)
-    .order("touched_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-
-  if (error) {
-    throw error;
-  }
+  const [touch] = await getDb()<Pick<AdTouchRow, "id" | "touched_at">[]>`
+    select id, touched_at
+    from kapso.ad_touches
+    where contact_id = ${contactId}
+      and ctwa_clid is not null
+    order by touched_at desc
+    limit 1
+  `;
 
   if (!touch || Date.now() - new Date(touch.touched_at).getTime() > AD_WINDOW_MS) {
     return null;

@@ -1,5 +1,5 @@
 import { getEnv } from "@/config/env";
-import { getSupabaseAdmin } from "@/lib/supabase";
+import { getDb } from "@/lib/db";
 import { argentinePhoneCandidates } from "@/utils/phone";
 
 /**
@@ -105,7 +105,7 @@ export async function loadRouteFacts(input: {
   phone: string;
   text?: string | null;
 }): Promise<RouteFacts> {
-  const db = getSupabaseAdmin();
+  const db = getDb();
   const candidates = argentinePhoneCandidates(input.phone);
   const empty: RouteFacts = {
     contactFound: false,
@@ -120,67 +120,60 @@ export async function loadRouteFacts(input: {
     return empty;
   }
 
-  const [{ data: contact, error }, { data: opening, error: openingError }] = await Promise.all([
-    db.from("contacts").select("id, phone_number").in("phone_number", candidates).limit(1).maybeSingle(),
-    db.from("opening_messages").select("id").in("phone_number", candidates).limit(1).maybeSingle(),
+  const [[contact], [opening]] = await Promise.all([
+    db<{ id: string; phone_number: string }[]>`
+      select id, phone_number
+      from kapso.contacts
+      where phone_number in ${db(candidates)}
+      limit 1
+    `,
+    db<{ id: string }[]>`
+      select id
+      from kapso.opening_messages
+      where phone_number in ${db(candidates)}
+      limit 1
+    `,
   ]);
-  if (error) {
-    throw error;
-  }
-  if (openingError) {
-    throw openingError;
-  }
   if (!contact) {
     return { ...empty, alreadyAnswered: Boolean(opening) };
   }
 
-  const [
-    { data: touch, error: touchError },
-    { data: conversations, error: conversationsError },
-    { data: outbound, error: outboundError },
-  ] = await Promise.all([
-      db
-        .from("ad_touches")
-        .select("touched_at")
-        .eq("contact_id", contact.id)
-        .not("ctwa_clid", "is", null)
-        .order("touched_at", { ascending: false })
-        .limit(1)
-        .maybeSingle(),
-      db
-        .from("conversations")
-        .select("id, stage, last_message_at")
-        .eq("contact_id", contact.id)
-        .gte("last_message_at", new Date(Date.now() - HANDOFF_QUIET_DAYS * DAY_MS).toISOString())
-        .order("last_message_at", { ascending: false, nullsFirst: false })
-        .limit(5),
-      db
-        .from("messages")
-        .select("id")
-        .eq("contact_id", contact.id)
-        .eq("direction", "outbound")
-        .limit(1)
-        .maybeSingle(),
-    ]);
-  if (touchError) {
-    throw touchError;
-  }
-  if (conversationsError) {
-    throw conversationsError;
-  }
-  if (outboundError) {
-    throw outboundError;
-  }
+  const quietSince = new Date(Date.now() - HANDOFF_QUIET_DAYS * DAY_MS).toISOString();
+  const [[touch], conversations, [outbound]] = await Promise.all([
+    db<{ touched_at: string }[]>`
+      select touched_at
+      from kapso.ad_touches
+      where contact_id = ${contact.id}
+        and ctwa_clid is not null
+      order by touched_at desc
+      limit 1
+    `,
+    db<{ id: string; stage: string }[]>`
+      select id, stage
+      from kapso.conversations
+      where contact_id = ${contact.id}
+        and last_message_at >= ${quietSince}
+      order by last_message_at desc nulls last
+      limit 5
+    `,
+    db<{ id: string }[]>`
+      select id
+      from kapso.messages
+      where contact_id = ${contact.id}
+        and direction = 'outbound'
+      limit 1
+    `,
+  ]);
 
   return {
     contactFound: true,
     lastAdTouchAt: touch?.touched_at ?? null,
     // Una charla marcada ganado o perdido frena al agente aunque Kapso abra otra conversación.
     stage:
-      conversations?.find((row) => SILENT_STAGES.has(row.stage))?.stage ??
-      conversations?.[0]?.stage ??
+      conversations.find((row) => SILENT_STAGES.has(row.stage))?.stage ??
+      conversations[0]?.stage ??
       null,
-    lastHandoffAt: await findLastHandoffAt((conversations ?? []).map((row) => row.id)),
+    lastHandoffAt: await findLastHandoffAt(conversations.map((row) => row.id)),
     text: input.text ?? null,
     alreadyAnswered: Boolean(opening || outbound),
     phoneNumber: contact.phone_number,

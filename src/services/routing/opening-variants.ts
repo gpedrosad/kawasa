@@ -1,4 +1,4 @@
-import { getSupabaseAdmin } from "@/lib/supabase";
+import { getDb } from "@/lib/db";
 
 /**
  * A/B del primer mensaje a leads de anuncios. Antes de escribir, el anuncio ya le mostró
@@ -44,33 +44,27 @@ export function pickOpeningVariant(
 export async function assignOpeningMessage(
   phoneNumber: string,
 ): Promise<{ variant: OpeningVariant; message: string } | null> {
-  const db = getSupabaseAdmin();
+  const db = getDb();
 
-  const { data: rows, error: countError } = await db
-    .from("opening_messages")
-    .select("variant")
-    .in("variant", ACTIVE_OPENING_VARIANTS);
-  if (countError) {
-    throw countError;
-  }
+  const rows = await db<{ variant: OpeningVariant; leads: number }[]>`
+    select variant, count(*)::int as leads
+    from kapso.opening_messages
+    where variant in ${db(ACTIVE_OPENING_VARIANTS)}
+    group by variant
+  `;
   const counts: Partial<Record<OpeningVariant, number>> = {};
-  for (const row of rows ?? []) {
-    const variant = row.variant as OpeningVariant;
-    counts[variant] = (counts[variant] ?? 0) + 1;
+  for (const row of rows) {
+    counts[row.variant] = row.leads;
   }
 
   const variant = pickOpeningVariant(counts);
   const message = OPENING_VARIANTS[variant];
-  const { data: inserted, error } = await db
-    .from("opening_messages")
-    .upsert(
-      { phone_number: phoneNumber, variant, message },
-      { onConflict: "phone_number", ignoreDuplicates: true },
-    )
-    .select("id");
-  if (error) {
-    throw error;
-  }
+  const inserted = await db`
+    insert into kapso.opening_messages (phone_number, variant, message)
+    values (${phoneNumber}, ${variant}, ${message})
+    on conflict (phone_number) do nothing
+    returning id
+  `;
 
-  return inserted && inserted.length > 0 ? { variant, message } : null;
+  return inserted.length > 0 ? { variant, message } : null;
 }

@@ -17,13 +17,13 @@ const envSchema = z.object({
     .string()
     .url()
     .default("https://api.kapso.ai/meta/whatsapp"),
-  SUPABASE_URL: z
-    .string({ error: "SUPABASE_URL es requerida" })
-    .url()
-    .default("https://dkpihigjlifjvxiszkew.supabase.co"),
-  SUPABASE_SERVICE_ROLE_KEY: z
-    .string({ error: "SUPABASE_SERVICE_ROLE_KEY es requerida" })
-    .min(1, "SUPABASE_SERVICE_ROLE_KEY no puede estar vacía"),
+  /** Postgres de AgendApp por el pooler (puerto 6543) con el rol kawa_service. */
+  KAWA_DATABASE_URL: z
+    .string({ error: "KAWA_DATABASE_URL es requerida" })
+    .regex(
+      /^postgres(ql)?:\/\//,
+      "KAWA_DATABASE_URL tiene que empezar con postgresql://",
+    ),
   LOG_LEVEL: z
     .enum(["debug", "info", "warn", "error"])
     .default("info"),
@@ -64,8 +64,7 @@ export function getEnv(): Env {
     KAPSO_PHONE_NUMBER_ID: process.env.KAPSO_PHONE_NUMBER_ID,
     KAPSO_WEBHOOK_SECRET: process.env.KAPSO_WEBHOOK_SECRET,
     KAPSO_BASE_URL: process.env.KAPSO_BASE_URL,
-    SUPABASE_URL: process.env.SUPABASE_URL,
-    SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY,
+    KAWA_DATABASE_URL: process.env.KAWA_DATABASE_URL,
     LOG_LEVEL: process.env.LOG_LEVEL,
     META_CAPI_ACCESS_TOKEN: process.env.META_CAPI_ACCESS_TOKEN,
     META_DATASET_ID: process.env.META_DATASET_ID,

@@ -1,15 +1,24 @@
 import { createHash, randomUUID } from "node:crypto";
 import { logger } from "@/lib/logger";
-import { getSupabaseAdmin } from "@/lib/supabase";
+import { getDb, rowsOrEmpty, toJsonb } from "@/lib/db";
 import { sendConversion } from "@/services/attribution/meta-capi";
 import type {
   RecordConversionInput,
   StoredConversion,
 } from "@/types/attribution";
-import type { Json } from "@/types/database";
+import type { ConversionRow } from "@/types/database";
 
-const CONVERSION_COLUMNS =
-  "id, event_name, event_id, status, conversation_id, ad_touch_id, custom_data";
+const CONVERSION_COLUMNS = [
+  "id",
+  "event_name",
+  "event_id",
+  "status",
+  "conversation_id",
+  "ad_touch_id",
+  "custom_data",
+] as const;
+
+type SavedConversion = Pick<ConversionRow, (typeof CONVERSION_COLUMNS)[number]>;
 
 function defaultEventId(input: RecordConversionInput): string {
   const day = (input.eventTime ? new Date(input.eventTime) : new Date())
@@ -31,28 +40,32 @@ function defaultEventId(input: RecordConversionInput): string {
 async function findAdTouchId(
   input: RecordConversionInput,
 ): Promise<string | null> {
-  const db = getSupabaseAdmin();
+  const db = getDb();
 
   if (input.conversationId) {
-    const { data } = await db
-      .from("ad_touches")
-      .select("id")
-      .eq("conversation_id", input.conversationId)
-      .maybeSingle();
-    if (data?.id) {
-      return data.id;
+    const [touch] = await rowsOrEmpty(
+      db<{ id: string }[]>`
+        select id from kapso.ad_touches where conversation_id = ${input.conversationId}
+      `,
+      "ad touch de la conversación",
+    );
+    if (touch) {
+      return touch.id;
     }
   }
 
   if (input.contactId) {
-    const { data } = await db
-      .from("ad_touches")
-      .select("id")
-      .eq("contact_id", input.contactId)
-      .order("touched_at", { ascending: false })
-      .limit(1)
-      .maybeSingle();
-    return data?.id ?? null;
+    const [touch] = await rowsOrEmpty(
+      db<{ id: string }[]>`
+        select id
+        from kapso.ad_touches
+        where contact_id = ${input.contactId}
+        order by touched_at desc
+        limit 1
+      `,
+      "ad touch del contacto",
+    );
+    return touch?.id ?? null;
   }
 
   return null;
@@ -70,48 +83,42 @@ export async function recordConversion(
     ? new Date(input.eventTime).toISOString()
     : new Date().toISOString();
   const adTouchId = await findAdTouchId(input);
-  const db = getSupabaseAdmin();
+  const db = getDb();
 
-  const { data: inserted, error } = await db
-    .from("conversions")
-    .upsert(
-      {
-        contact_id: input.contactId ?? null,
-        conversation_id: input.conversationId ?? null,
-        ad_touch_id: adTouchId,
-        event_name: input.eventName,
-        event_id: eventId,
-        event_time: eventTime,
-        value: input.value ?? null,
-        currency: input.currency ?? "USD",
-        action_source: input.actionSource ?? "business_messaging",
-        status: "pending",
-        custom_data: (input.customData as Json | undefined) ?? {},
-        user_data: (input.userData as Json | undefined) ?? {
-          external_id: input.contactId ?? randomUUID(),
-        },
-      },
-      { onConflict: "event_id", ignoreDuplicates: true },
+  const [inserted] = await db<SavedConversion[]>`
+    insert into kapso.conversions (
+      contact_id, conversation_id, ad_touch_id, event_name, event_id, event_time,
+      value, currency, action_source, status, custom_data, user_data
+    ) values (
+      ${input.contactId ?? null},
+      ${input.conversationId ?? null},
+      ${adTouchId},
+      ${input.eventName},
+      ${eventId},
+      ${eventTime},
+      ${input.value ?? null},
+      ${input.currency ?? "USD"},
+      ${input.actionSource ?? "business_messaging"},
+      'pending',
+      ${toJsonb(input.customData ?? {})},
+      ${toJsonb(input.userData ?? { external_id: input.contactId ?? randomUUID() })}
     )
-    .select(CONVERSION_COLUMNS);
+    on conflict (event_id) do nothing
+    returning ${db(CONVERSION_COLUMNS)}
+  `;
 
-  if (error) {
-    throw error;
-  }
-
-  const created = Boolean(inserted?.length);
-  let data = inserted?.[0];
+  const created = Boolean(inserted);
+  let data = inserted;
 
   if (!data) {
-    const { data: existing, error: existingError } = await db
-      .from("conversions")
-      .select(CONVERSION_COLUMNS)
-      .eq("event_id", eventId)
-      .single();
-    if (existingError) {
-      throw existingError;
+    [data] = await db<SavedConversion[]>`
+      select ${db(CONVERSION_COLUMNS)}
+      from kapso.conversions
+      where event_id = ${eventId}
+    `;
+    if (!data) {
+      throw new Error(`No se encontró la conversión ${eventId}`);
     }
-    data = existing;
   }
 
   let status = data.status as StoredConversion["status"];

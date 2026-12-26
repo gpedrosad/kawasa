@@ -1,8 +1,8 @@
 import { getEnv } from "@/config/env";
 import { logger } from "@/lib/logger";
-import { getSupabaseAdmin } from "@/lib/supabase";
+import { getDb, rowsOrEmpty, toJsonb } from "@/lib/db";
 import type { ConversionStatus } from "@/types/attribution";
-import type { Json } from "@/types/database";
+import type { AdTouchRow, ConversionRow, Json } from "@/types/database";
 
 const GRAPH_URL = "https://graph.facebook.com/v21.0";
 const MAX_ATTEMPTS = 5;
@@ -58,18 +58,27 @@ export async function sendConversion(
   conversionId: string,
 ): Promise<ConversionStatus> {
   const env = getEnv();
-  const db = getSupabaseAdmin();
+  const db = getDb();
 
-  const { data: conversion, error } = await db
-    .from("conversions")
-    .select(
-      "id, event_name, event_time, value, currency, status, attempts, ad_touch_id",
-    )
-    .eq("id", conversionId)
-    .single();
+  const [conversion] = await db<
+    Pick<
+      ConversionRow,
+      | "event_name"
+      | "event_time"
+      | "value"
+      | "currency"
+      | "status"
+      | "attempts"
+      | "ad_touch_id"
+    >[]
+  >`
+    select event_name, event_time, value, currency, status, attempts, ad_touch_id
+    from kapso.conversions
+    where id = ${conversionId}
+  `;
 
-  if (error) {
-    throw error;
+  if (!conversion) {
+    throw new Error(`No existe la conversión ${conversionId}`);
   }
 
   const current = conversion.status as ConversionStatus;
@@ -84,22 +93,25 @@ export async function sendConversion(
     return "pending";
   }
 
-  const { data: touch } = conversion.ad_touch_id
-    ? await db
-        .from("ad_touches")
-        .select("ctwa_clid")
-        .eq("id", conversion.ad_touch_id)
-        .maybeSingle()
-    : { data: null };
+  const [touch] = conversion.ad_touch_id
+    ? await rowsOrEmpty(
+        db<Pick<AdTouchRow, "ctwa_clid">[]>`
+          select ctwa_clid from kapso.ad_touches where id = ${conversion.ad_touch_id}
+        `,
+        "ad touch de la conversión",
+      )
+    : [];
 
   if (!touch?.ctwa_clid) {
-    await db
-      .from("conversions")
-      .update({
-        status: "skipped",
-        error_message: "Sin ctwa_clid: no vino de un anuncio",
-      })
-      .eq("id", conversionId);
+    await rowsOrEmpty(
+      db`
+        update kapso.conversions
+        set status = 'skipped',
+            error_message = 'Sin ctwa_clid: no vino de un anuncio'
+        where id = ${conversionId}
+      `,
+      "marcar conversión skipped",
+    );
     return "skipped";
   }
 
@@ -149,20 +161,15 @@ export async function sendConversion(
       fetchError instanceof Error ? fetchError.message : String(fetchError);
   }
 
-  const { error: updateError } = await db
-    .from("conversions")
-    .update({
-      status,
-      meta_response: metaResponse,
-      error_message: errorMessage,
-      attempts: conversion.attempts + 1,
-      sent_at: status === "sent" ? new Date().toISOString() : null,
-    })
-    .eq("id", conversionId);
-
-  if (updateError) {
-    throw updateError;
-  }
+  await db`
+    update kapso.conversions
+    set status = ${status},
+        meta_response = ${toJsonb(metaResponse)},
+        error_message = ${errorMessage},
+        attempts = ${conversion.attempts + 1},
+        sent_at = ${status === "sent" ? new Date().toISOString() : null}
+    where id = ${conversionId}
+  `;
 
   logger.info("Conversión enviada a Meta CAPI", {
     conversionId,
@@ -179,20 +186,17 @@ export async function sendPendingConversions(limit = 50): Promise<{
   processed: number;
   byStatus: Record<string, number>;
 }> {
-  const { data, error } = await getSupabaseAdmin()
-    .from("conversions")
-    .select("id")
-    .in("status", ["pending", "failed"])
-    .lt("attempts", MAX_ATTEMPTS)
-    .order("created_at", { ascending: true })
-    .limit(limit);
-
-  if (error) {
-    throw error;
-  }
+  const rows = await getDb()<{ id: string }[]>`
+    select id
+    from kapso.conversions
+    where status in ('pending', 'failed')
+      and attempts < ${MAX_ATTEMPTS}
+    order by created_at asc
+    limit ${limit}
+  `;
 
   const byStatus: Record<string, number> = {};
-  for (const row of data ?? []) {
+  for (const row of rows) {
     try {
       const status = await sendConversion(row.id);
       byStatus[status] = (byStatus[status] ?? 0) + 1;
@@ -205,5 +209,5 @@ export async function sendPendingConversions(limit = 50): Promise<{
     }
   }
 
-  return { processed: data?.length ?? 0, byStatus };
+  return { processed: rows.length, byStatus };
 }

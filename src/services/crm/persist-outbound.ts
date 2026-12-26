@@ -1,10 +1,9 @@
+import { getDb, toJsonb } from "@/lib/db";
 import { logger } from "@/lib/logger";
-import { getSupabaseAdmin } from "@/lib/supabase";
 import {
   resolveOccurredAt,
   toMediaJson,
 } from "@/services/crm/persist-incoming";
-import type { Json } from "@/types/database";
 import type { Conversation, IncomingMessage } from "@/types/whatsapp";
 
 const STATUS_RANK: Record<string, number> = {
@@ -35,27 +34,17 @@ export async function persistOutboundMessage(input: {
       ? input.eventStatus
       : message.status;
 
-  const db = getSupabaseAdmin();
+  const db = getDb();
 
-  const { data: existing, error: existingError } = await db
-    .from("messages")
-    .select("id, status")
-    .eq("provider_message_id", message.id)
-    .maybeSingle();
-
-  if (existingError) {
-    throw existingError;
-  }
+  const [existing] = await db<{ id: string; status: string }[]>`
+    select id, status from kapso.messages where provider_message_id = ${message.id}
+  `;
 
   if (existing) {
     if (status && rank(status) > rank(existing.status)) {
-      const { error } = await db
-        .from("messages")
-        .update({ status })
-        .eq("id", existing.id);
-      if (error) {
-        throw error;
-      }
+      await db`
+        update kapso.messages set status = ${status} where id = ${existing.id}
+      `;
     }
     return;
   }
@@ -80,71 +69,60 @@ export async function persistOutboundMessage(input: {
     resolveOccurredAt(message.timestamp) ?? new Date().toISOString();
 
   // No pisar el nombre del contacto: solo se crea si no existe.
-  const { data: found, error: findError } = await db
-    .from("contacts")
-    .select("id")
-    .eq("phone_number", phone)
-    .maybeSingle();
-
-  if (findError) {
-    throw findError;
-  }
-
-  let contactId = found?.id;
-  if (!contactId) {
-    const { data: created, error: createError } = await db
-      .from("contacts")
-      .upsert(
-        {
-          phone_number: phone,
-          wa_id: phone,
-          profile_name: conversation?.contactName ?? message.contactName ?? null,
-        },
-        { onConflict: "phone_number" },
+  let [contact] = await db<{ id: string }[]>`
+    select id from kapso.contacts where phone_number = ${phone}
+  `;
+  if (!contact) {
+    [contact] = await db<[{ id: string }]>`
+      insert into kapso.contacts (phone_number, wa_id, profile_name)
+      values (
+        ${phone},
+        ${phone},
+        ${conversation?.contactName ?? message.contactName ?? null}
       )
-      .select("id")
-      .single();
-    if (createError) {
-      throw createError;
-    }
-    contactId = created.id;
+      on conflict (phone_number) do update set
+        wa_id = excluded.wa_id,
+        profile_name = excluded.profile_name
+      returning id
+    `;
   }
+  const contactId = contact.id;
 
-  const { error: conversationError } = await db.from("conversations").upsert(
-    {
-      id: conversationId,
-      contact_id: contactId,
-      phone_number_id:
-        message.phoneNumberId ?? conversation?.phoneNumberId ?? null,
-      last_message_at: occurredAt,
-      last_outbound_at: occurredAt,
-    },
-    { onConflict: "id" },
-  );
+  await db`
+    insert into kapso.conversations (
+      id, contact_id, phone_number_id, last_message_at, last_outbound_at
+    ) values (
+      ${conversationId},
+      ${contactId},
+      ${message.phoneNumberId ?? conversation?.phoneNumberId ?? null},
+      ${occurredAt},
+      ${occurredAt}
+    )
+    on conflict (id) do update set
+      contact_id = excluded.contact_id,
+      phone_number_id = excluded.phone_number_id,
+      last_message_at = excluded.last_message_at,
+      last_outbound_at = excluded.last_outbound_at
+  `;
 
-  if (conversationError) {
-    throw conversationError;
-  }
-
-  const { error: messageError } = await db.from("messages").upsert(
-    {
-      provider_message_id: message.id,
-      conversation_id: conversationId,
-      contact_id: contactId,
-      direction: "outbound",
-      type: message.type,
-      status: status ?? "sent",
-      text: message.text ?? null,
-      media: toMediaJson(message.media),
-      occurred_at: occurredAt,
-      raw: (message.raw as Json | undefined) ?? null,
-    },
-    { onConflict: "provider_message_id", ignoreDuplicates: true },
-  );
-
-  if (messageError) {
-    throw messageError;
-  }
+  await db`
+    insert into kapso.messages (
+      provider_message_id, conversation_id, contact_id, direction, type, status,
+      text, media, occurred_at, raw
+    ) values (
+      ${message.id},
+      ${conversationId},
+      ${contactId},
+      'outbound',
+      ${message.type},
+      ${status ?? "sent"},
+      ${message.text ?? null},
+      ${toJsonb(toMediaJson(message.media))},
+      ${occurredAt},
+      ${toJsonb(message.raw)}
+    )
+    on conflict (provider_message_id) do nothing
+  `;
 
   logger.info("Mensaje saliente persistido en KaWa", {
     contactId,
